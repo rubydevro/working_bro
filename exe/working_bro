@@ -1,0 +1,7 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "working_bro"
+require "working_bro/cli"
+
+exit WorkingBro::CLI.new(ARGV).run
