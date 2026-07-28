@@ -436,9 +436,6 @@ bundle exec rake test
 gem build working_bro.gemspec
 ```
 
-The broader product plan is in
-[`docs/BUILD_PLAN.md`](docs/BUILD_PLAN.md).
-
 ## License
 
 WorkingBro is available under the MIT License.
