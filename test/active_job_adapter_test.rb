@@ -34,6 +34,7 @@ class ActiveJobAdapterTest < WorkingBroTestCase
     active_job = ActiveProbeJob.perform_later("hello")
     stored = @store.job(active_job.provider_job_id)
 
+    assert_equal active_job.job_id, active_job.provider_job_id
     assert_equal "WorkingBro::ActiveJobWrapper", stored.fetch("class")
     assert_equal "mailers", stored.fetch("queue")
     assert_equal "ActiveProbeJob", stored.fetch("args").first.fetch("job_class")
@@ -59,5 +60,14 @@ class ActiveJobAdapterTest < WorkingBroTestCase
   ensure
     worker&.stop(timeout: 1)
     thread&.join(1)
+  end
+
+  def test_same_active_job_class_and_application_arguments_are_unique
+    first = ActiveProbeJob.perform_later("same")
+    second = ActiveProbeJob.perform_later("same")
+
+    assert_equal first.provider_job_id, second.provider_job_id
+    refute_equal second.job_id, second.provider_job_id
+    assert_equal 1, @store.queue_size("mailers")
   end
 end

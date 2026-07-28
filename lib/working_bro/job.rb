@@ -18,6 +18,24 @@ module WorkingBro
 
       alias job_options working_bro_options
 
+      def retry_delay(&block)
+        return @working_bro_retry_delay = block if block
+
+        @working_bro_retry_delay
+      end
+
+      def retries_exhausted(&block)
+        return @working_bro_retries_exhausted = block if block
+
+        @working_bro_retries_exhausted
+      end
+
+      def discard_on(*exceptions)
+        @working_bro_discard_exceptions ||= []
+        @working_bro_discard_exceptions.concat(exceptions) unless exceptions.empty?
+        @working_bro_discard_exceptions
+      end
+
       def perform_async(*args)
         Client.push(self, args, working_bro_options)
       end

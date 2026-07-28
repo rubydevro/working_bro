@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "openssl"
 require "rack"
 require "time"
 require "working_bro"
@@ -9,6 +10,13 @@ module WorkingBro
   class Web
     JOBS_PAGE_SIZE = 25
     EVENTS_LIMIT = 200
+    METRICS_MINUTES = 60
+    MAX_METRICS_MINUTES = 1_440
+    ASSET_ROOT = File.expand_path("web/assets", __dir__)
+    ASSETS = {
+      "/assets/chart.umd.min.js" => ["chart.umd.min.js", "text/javascript; charset=utf-8"],
+      "/assets/metrics.js" => ["metrics.js", "text/javascript; charset=utf-8"]
+    }.freeze
     NAVIGATION = [
       ["Overview", "/"],
       ["Queues", "/queues"],
@@ -27,13 +35,22 @@ module WorkingBro
       end
     end
 
-    def initialize(store: nil)
+    def initialize(store: nil, actions: false, authenticator: nil)
+      raise ConfigurationError, "web actions require an authenticator" if actions && !authenticator
+
       @provided_store = store
+      @actions = actions
+      @authenticator = authenticator
+      @csrf_secret = SecureRandom.hex(32)
     end
 
     def call(environment)
       request = Rack::Request.new(environment)
+      return action_response(request) if request.post?
       return response(405, "Method Not Allowed", request) unless request.get?
+      return asset_response(request.path_info) if ASSETS.key?(request.path_info)
+      return metrics_json_response(request) if request.path_info == "/metrics.json"
+      return health_response(request.path_info) if request.path_info.start_with?("/health")
 
       title, content = route(request)
       response(200, layout(title, content, request), request)
@@ -86,7 +103,7 @@ module WorkingBro
       when "/processes"
         ["Processes", processes_page]
       when "/metrics"
-        ["Metrics", metrics_page]
+        ["Metrics", metrics_page(request)]
       when "/events"
         ["Events", events_page(request)]
       when %r{\A/jobs/([a-zA-Z0-9_-]+)\z}
@@ -151,6 +168,7 @@ module WorkingBro
       <<~HTML
         <h1>#{h(queue)}</h1>
         <p>#{number(total)} #{job_class ? "matching " : ""}ready jobs.</p>
+        #{queue_actions(request, queue)}
         #{jobs_page(jobs, request, pagination:, job_class:)}
       HTML
     end
@@ -186,34 +204,41 @@ module WorkingBro
           h(process["process_id"]),
           h(process["hostname"]),
           h(process["pid"]),
+          h(process["status"]),
+          h(process["version"]),
+          h(process["release_id"]),
+          h(process["environment"]),
+          h(process["queues"]),
           h(process["concurrency"]),
           number(process["inflight_count"]),
           "#{format("%.1f", now - heartbeat)}s ago"
         ]
       end
-      "<h1>Processes</h1>#{table(["Process ID", "Host", "PID", "Concurrency", "Busy", "Last heartbeat"], rows)}"
+      "<h1>Processes</h1>#{table([
+        "Process ID", "Host", "PID", "Status", "Version", "Release",
+        "Environment", "Queues", "Concurrency", "Busy", "Last heartbeat"
+      ], rows)}"
     end
 
-    def metrics_page
-      metrics = store.minute_metrics(minutes: 60).reverse
-      timeline = metrics_timeline(minutes: 60)
-      totals = timeline.each_with_object({ "enqueued" => 0, "success" => 0, "failure" => 0 }) do |point, sum|
-        sum.each_key { |key| sum[key] += point.fetch(key) }
-      end
-      finished_total = totals.fetch("success") + totals.fetch("failure")
-      success_rate = finished_total.zero? ? "—" : "#{format("%.1f", (totals.fetch("success").to_f / finished_total) * 100)}%"
+    def metrics_page(request)
+      metrics = store.minute_metrics(minutes: METRICS_MINUTES).reverse
+      payload = metrics_payload(minutes: METRICS_MINUTES)
+      totals = payload.fetch("totals")
       summary_cards = [
         ["Enqueued", totals.fetch("enqueued"), "default"],
         ["Succeeded", totals.fetch("success"), "healthy"],
         ["Failed attempts", totals.fetch("failure"), "danger"],
-        ["Success rate", success_rate, "healthy"]
+        ["Success rate", totals.fetch("success_rate"), "healthy"]
       ].map do |label, value, tone|
         rendered_value = value.is_a?(Numeric) ? number(value) : h(value)
-        %(<div class="stat-card #{tone}"><span>#{h(label)} · 60 min</span><strong>#{rendered_value}</strong></div>)
+        metric_key = { "Enqueued" => "enqueued", "Succeeded" => "success", "Failed attempts" => "failure", "Success rate" => "success-rate" }.fetch(label)
+        %(<div class="stat-card #{tone}"><span>#{h(label)} · 60 min</span><strong data-metric-total="#{metric_key}">#{rendered_value}</strong></div>)
       end.join
       rows = metrics.map do |metric|
         finished = metric.fetch("success") + metric.fetch("failure")
         success_rate = finished.zero? ? "" : "#{format("%.1f", (metric.fetch("success").to_f / finished) * 100)}%"
+        average_execution = finished.zero? ? "" : format("%.3fs", metric.fetch("execution_seconds") / finished)
+        average_latency = finished.zero? ? "" : format("%.3fs", metric.fetch("queue_latency_seconds") / finished)
         [
           timestamp(metric.fetch("bucket")),
           h(metric.fetch("queue")),
@@ -221,16 +246,21 @@ module WorkingBro
           number(metric.fetch("success")),
           number(metric.fetch("failure")),
           number(finished),
-          success_rate
+          success_rate,
+          average_execution,
+          average_latency
         ]
       end
       content = metrics.empty? ? empty_state("No metrics recorded in the last 60 minutes.") :
-        table(["Minute", "Queue", "Enqueued", "Succeeded", "Failed attempts", "Finished", "Success rate"], rows)
+        table([
+          "Minute", "Queue", "Enqueued", "Succeeded", "Failed attempts",
+          "Finished", "Success rate", "Avg execution", "Avg queue latency"
+        ], rows)
       <<~HTML
         <h1>Metrics</h1>
         <p>Per-minute counters for the last 60 minutes. Failed attempts include jobs that will retry.</p>
         <div class="cards metric-cards">#{summary_cards}</div>
-        #{metrics_chart(timeline)}
+        #{metrics_chart(request)}
         <div class="section-heading"><div><h2>Per-queue counters</h2><p>Non-empty minute buckets grouped by queue</p></div></div>
         #{content}
       HTML
@@ -238,6 +268,18 @@ module WorkingBro
 
     def metrics_timeline(minutes:)
       rows = store.minute_metrics(minutes:, include_empty: true)
+      if rows.empty?
+        final_bucket = (store.redis_time / 60).floor * 60
+        return minutes.times.map do |index|
+          {
+            "bucket" => final_bucket - ((minutes - index - 1) * 60),
+            "enqueued" => 0,
+            "success" => 0,
+            "failure" => 0
+          }
+        end
+      end
+
       rows.group_by { |row| row.fetch("bucket") }.sort.map do |bucket, bucket_rows|
         {
           "bucket" => bucket,
@@ -248,55 +290,16 @@ module WorkingBro
       end
     end
 
-    def metrics_chart(timeline)
-      return empty_state("No queues are available for charting yet.") if timeline.empty?
-
-      width = 1_000.0
-      height = 270.0
-      left = 56.0
-      right = 18.0
-      top = 22.0
-      bottom = 42.0
-      plot_width = width - left - right
-      plot_height = height - top - bottom
-      maximum = timeline.flat_map { |point| point.values_at("enqueued", "success", "failure") }.max.to_i
-      axis_maximum = nice_axis_maximum(maximum)
-
-      coordinates = lambda do |metric|
-        timeline.each_with_index.map do |point, index|
-          x = left + ((index.to_f / [timeline.length - 1, 1].max) * plot_width)
-          y = top + plot_height - ((point.fetch(metric).to_f / axis_maximum) * plot_height)
-          [x.round(2), y.round(2)]
-        end
-      end
-      enqueued_points = coordinates.call("enqueued")
-      success_points = coordinates.call("success")
-      failure_points = coordinates.call("failure")
-      polyline = ->(points) { points.map { |x, y| "#{x},#{y}" }.join(" ") }
-      success_area = [
-        "#{success_points.first.first},#{top + plot_height}",
-        *success_points.map { |x, y| "#{x},#{y}" },
-        "#{success_points.last.first},#{top + plot_height}"
-      ].join(" ")
-
-      horizontal_grid = 5.times.map do |index|
-        ratio = index / 4.0
-        y = top + (ratio * plot_height)
-        value = (axis_maximum * (1 - ratio)).round
-        %(<line x1="#{left}" y1="#{y.round(2)}" x2="#{width - right}" y2="#{y.round(2)}" class="chart-grid"/><text x="#{left - 10}" y="#{(y + 4).round(2)}" class="chart-axis" text-anchor="end">#{h(compact_number(value))}</text>)
-      end.join
-
-      label_indexes = [0, 15, 30, 45, timeline.length - 1].uniq.select { |index| index < timeline.length }
-      x_labels = label_indexes.map do |index|
-        x = left + ((index.to_f / [timeline.length - 1, 1].max) * plot_width)
-        label = Time.at(timeline.fetch(index).fetch("bucket")).utc.strftime("%H:%M")
-        %(<text x="#{x.round(2)}" y="#{height - 14}" class="chart-axis" text-anchor="#{index.zero? ? "start" : index == timeline.length - 1 ? "end" : "middle"}">#{h(label)}</text>)
-      end.join
-
+    def metrics_chart(request)
+      metrics_url = "#{request.script_name}/metrics.json?minutes=#{METRICS_MINUTES}"
       <<~HTML
         <section class="chart-panel">
           <header class="chart-header">
-            <div><h2>Throughput</h2><p>Jobs enqueued and execution outcomes, last 60 minutes</p></div>
+            <div>
+              <h2>Throughput</h2>
+              <p>Jobs enqueued and execution outcomes, refreshed every 5 seconds</p>
+              <span class="metrics-status" data-metrics-status data-state="loading" aria-live="polite">Loading live metrics…</span>
+            </div>
             <div class="chart-legend">
               <span><i class="legend-line enqueued"></i>Enqueued</span>
               <span><i class="legend-line succeeded"></i>Succeeded</span>
@@ -304,23 +307,33 @@ module WorkingBro
             </div>
           </header>
           <div class="chart-wrap">
-            <svg class="metrics-chart" viewBox="0 0 #{width.to_i} #{height.to_i}" role="img" aria-label="WorkingBro enqueue, success, and failure throughput over the last 60 minutes">
-              <defs>
-                <linearGradient id="success-area" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#2ecc7a" stop-opacity=".16"/>
-                  <stop offset="100%" stop-color="#2ecc7a" stop-opacity="0"/>
-                </linearGradient>
-              </defs>
-              #{horizontal_grid}
-              #{x_labels}
-              <polygon points="#{success_area}" fill="url(#success-area)"/>
-              <polyline points="#{polyline.call(enqueued_points)}" class="chart-line chart-enqueued"/>
-              <polyline points="#{polyline.call(success_points)}" class="chart-line chart-success"/>
-              <polyline points="#{polyline.call(failure_points)}" class="chart-line chart-failure"/>
-            </svg>
+            <canvas class="metrics-chart" data-working-bro-metrics data-metrics-url="#{h(metrics_url)}" role="img" aria-label="WorkingBro enqueue, success, and failure throughput over the last 60 minutes">
+              Live job throughput chart.
+            </canvas>
           </div>
         </section>
       HTML
+    end
+
+    def metrics_payload(minutes:)
+      timeline = metrics_timeline(minutes:)
+      totals = timeline.each_with_object({ "enqueued" => 0, "success" => 0, "failure" => 0 }) do |point, sum|
+        sum.each_key { |key| sum[key] += point.fetch(key) }
+      end
+      finished = totals.fetch("success") + totals.fetch("failure")
+      totals["success_rate"] = finished.zero? ? "—" : "#{format("%.1f", (totals.fetch("success").to_f / finished) * 100)}%"
+      {
+        "generated_at" => Time.at(store.redis_time).utc.iso8601(3),
+        "minutes" => minutes,
+        "timestamps" => timeline.map { |point| point.fetch("bucket") },
+        "labels" => timeline.map { |point| Time.at(point.fetch("bucket")).utc.strftime("%H:%M") },
+        "series" => {
+          "enqueued" => timeline.map { |point| point.fetch("enqueued") },
+          "success" => timeline.map { |point| point.fetch("success") },
+          "failure" => timeline.map { |point| point.fetch("failure") }
+        },
+        "totals" => totals
+      }
     end
 
     def events_page(request)
@@ -366,6 +379,7 @@ module WorkingBro
       <<~HTML
         <h1>#{h(display_class(job))}</h1>
         <p>Job <code>#{h(jid)}</code> #{badge(job["state"])}</p>
+        #{job_actions(request, job)}
         <dl>#{metadata}</dl>
         <h2>Arguments</h2>
         <pre>#{h(args)}</pre>
@@ -377,6 +391,14 @@ module WorkingBro
     end
 
     def layout(title, content, request)
+      scripts = if request.path_info == "/metrics"
+                  <<~HTML
+                    <script src="#{h(request.script_name)}/assets/chart.umd.min.js" defer></script>
+                    <script src="#{h(request.script_name)}/assets/metrics.js" defer></script>
+                  HTML
+                else
+                  ""
+                end
       navigation = NAVIGATION.map do |label, path|
         active = request.path_info == path || (path != "/" && request.path_info.start_with?("#{path}/"))
         count = navigation_count(path)
@@ -542,26 +564,17 @@ module WorkingBro
               }
               .chart-header > div:first-child { flex: 1; }
               .chart-header p { margin: 3px 0 0; font-size: 11.5px; }
+              .metrics-status { display: block; margin-top: 5px; color: var(--muted); font-size: 10.5px; }
+              .metrics-status[data-state="ready"] { color: var(--green); }
+              .metrics-status[data-state="error"] { color: var(--red); }
               .chart-legend { display: flex; align-items: center; gap: 17px; color: var(--muted); font-size: 11px; }
               .chart-legend span { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
               .legend-line { width: 18px; height: 2px; display: inline-block; border-radius: 2px; }
               .legend-line.enqueued { background: var(--accent); }
               .legend-line.succeeded { background: var(--green); }
               .legend-line.failed { background: var(--red); }
-              .chart-wrap { padding: 14px 18px 8px; }
-              .metrics-chart { display: block; width: 100%; min-width: 620px; height: auto; overflow: visible; }
-              .chart-grid { stroke: rgba(60, 72, 108, .42); stroke-width: 1; vector-effect: non-scaling-stroke; }
-              .chart-axis { fill: var(--muted); font: 10px Inter, ui-sans-serif, sans-serif; }
-              .chart-line {
-                fill: none;
-                stroke-width: 2;
-                stroke-linecap: round;
-                stroke-linejoin: round;
-                vector-effect: non-scaling-stroke;
-              }
-              .chart-enqueued { stroke: var(--accent); }
-              .chart-success { stroke: var(--green); }
-              .chart-failure { stroke: var(--red); stroke-width: 1.6; }
+              .chart-wrap { position: relative; height: 300px; padding: 14px 18px 8px; }
+              .metrics-chart { display: block; width: 100% !important; height: 100% !important; }
               .panel-table {
                 overflow: auto;
                 margin-bottom: 14px;
@@ -622,6 +635,22 @@ module WorkingBro
               .filter-button { cursor: pointer; background: var(--accent); border-color: var(--accent); }
               .filter-button:hover { background: var(--accent-light); }
               .filter-clear { display: inline-flex; align-items: center; color: var(--muted); }
+              .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+              .action-form { margin: 0; }
+              .action-button {
+                height: 32px;
+                padding: 0 12px;
+                color: var(--text);
+                background: var(--surface);
+                border: 1px solid var(--border-2);
+                border-radius: 6px;
+                cursor: pointer;
+                font: 600 11px Inter, ui-sans-serif, sans-serif;
+              }
+              .action-button:hover { background: var(--surface-2); }
+              .action-button.warning { color: var(--orange); border-color: rgba(245, 166, 35, .3); }
+              .action-button.danger { color: var(--red); border-color: rgba(240, 79, 84, .3); }
+              .action-button.success { color: var(--green); border-color: rgba(46, 204, 122, .3); }
               .pagination {
                 min-height: 34px;
                 display: flex;
@@ -693,7 +722,7 @@ module WorkingBro
                 th, td { padding: 9px 12px; }
                 .chart-header { align-items: flex-start; flex-direction: column; }
                 .chart-legend { flex-wrap: wrap; }
-                .chart-wrap { overflow-x: auto; }
+                .chart-wrap { height: 260px; }
                 .job-filters { align-items: stretch; flex-direction: column; }
                 .filter-field select { width: 100%; min-width: 0; }
                 .filter-button, .filter-clear { justify-content: center; }
@@ -720,6 +749,7 @@ module WorkingBro
               <nav class="nav-grid">#{navigation}</nav>
               <main>#{content}</main>
             </div>
+            #{scripts}
           </body>
         </html>
       HTML
@@ -737,8 +767,184 @@ module WorkingBro
       ]
     end
 
+    def asset_response(path)
+      filename, content_type = ASSETS.fetch(path)
+      body = File.binread(File.join(ASSET_ROOT, filename))
+      [
+        200,
+        {
+          "content-type" => content_type,
+          "content-length" => body.bytesize.to_s,
+          "cache-control" => "public, max-age=31536000, immutable"
+        },
+        [body]
+      ]
+    end
+
+    def action_response(request)
+      return response(405, "Web actions are disabled", request) unless @actions
+      return response(403, "Forbidden", request) unless authenticated?(request)
+      return response(403, "Invalid authenticity token", request) unless valid_csrf_token?(request)
+
+      path = request.path_info
+      redirect_path = "/"
+      result = nil
+      expected_results = []
+      case path
+      when %r{\A/jobs/([a-zA-Z0-9_-]+)/cancel\z}
+        jid = Regexp.last_match(1)
+        result = store.cancel(jid)
+        expected_results = %i[cancelled cancel_requested]
+        redirect_path = "/jobs/#{jid}"
+      when %r{\A/jobs/([a-zA-Z0-9_-]+)/retry\z}
+        jid = Regexp.last_match(1)
+        result = store.retry_dead(jid)
+        expected_results = [:retried]
+        redirect_path = "/jobs/#{jid}"
+      when %r{\A/jobs/([a-zA-Z0-9_-]+)/delete\z}
+        result = store.delete_job(Regexp.last_match(1))
+        expected_results = [:deleted]
+        redirect_path = "/dead"
+      when %r{\A/queues/(.+)/(pause|unpause)\z}
+        action = Regexp.last_match(2)
+        queue = Rack::Utils.unescape_path(Regexp.last_match(1))
+        action == "pause" ? store.pause(queue) : store.unpause(queue)
+        result = action.to_sym
+        expected_results = %i[pause unpause]
+        redirect_path = "/queues/#{path_escape(queue)}"
+      else
+        return response(404, "Action not found", request)
+      end
+      return response(404, "Job not found", request) if result == :missing
+      return response(409, "Action is not valid for the current job state", request) unless expected_results.include?(result)
+
+      [
+        303,
+        {
+          "location" => "#{request.script_name}#{redirect_path}",
+          "content-type" => "text/html; charset=utf-8",
+          "content-length" => "0",
+          "cache-control" => "no-store"
+        },
+        []
+      ]
+    end
+
+    def metrics_json_response(request)
+      minutes = Integer(request.params.fetch("minutes", METRICS_MINUTES))
+      minutes = [[minutes, 1].max, MAX_METRICS_MINUTES].min
+      body = JSON.generate(metrics_payload(minutes:))
+      [
+        200,
+        {
+          "content-type" => "application/json; charset=utf-8",
+          "content-length" => body.bytesize.to_s,
+          "cache-control" => "no-store"
+        },
+        [body]
+      ]
+    rescue ArgumentError, TypeError
+      body = JSON.generate("error" => "minutes must be an integer")
+      [
+        400,
+        {
+          "content-type" => "application/json; charset=utf-8",
+          "content-length" => body.bytesize.to_s,
+          "cache-control" => "no-store"
+        },
+        [body]
+      ]
+    end
+
+    def health_response(path)
+      return json_response(404, "status" => "not_found") unless %w[/health /health/live /health/ready].include?(path)
+      return json_response(200, "status" => "ok", "version" => WorkingBro::VERSION) if path == "/health/live"
+
+      payload = store.health
+      if store.configuration.outbox_enabled
+        outbox = Outbox.health(configuration: store.configuration)
+        payload["outbox"] = outbox
+      end
+      payload["invariants"] = store.check_invariants(limit: 200).length
+      ready = payload["redis"] == "ok" &&
+        payload["stale_processes"].zero? &&
+        payload["invariants"].zero? &&
+        (!payload["outbox"] || (
+          payload.dig("outbox", "database") == "ok" &&
+          payload.dig("outbox", "oldest_age").to_f <= store.configuration.health_outbox_max_age
+        ))
+      payload["status"] = ready ? "ok" : "error"
+      json_response(ready ? 200 : 503, payload)
+    rescue StandardError => error
+      json_response(503, "status" => "error", "error" => "#{error.class}: #{error.message}")
+    end
+
+    def json_response(status, payload)
+      body = JSON.generate(payload)
+      [
+        status,
+        {
+          "content-type" => "application/json; charset=utf-8",
+          "content-length" => body.bytesize.to_s,
+          "cache-control" => "no-store"
+        },
+        [body]
+      ]
+    end
+
     def error_page(error)
       "<h1>WorkingBro Web error</h1><p>#{h(error.class.name)}: #{h(error.message)}</p>"
+    end
+
+    def authenticated?(request)
+      @authenticator && @authenticator.call(request.env)
+    rescue StandardError
+      false
+    end
+
+    def csrf_token(request)
+      OpenSSL::HMAC.hexdigest("SHA256", @csrf_secret, request.script_name.to_s)
+    end
+
+    def valid_csrf_token?(request)
+      submitted = request.params["authenticity_token"].to_s
+      expected = csrf_token(request)
+      submitted.bytesize == expected.bytesize && Rack::Utils.secure_compare(submitted, expected)
+    end
+
+    def action_form(request, path, label, style = nil)
+      return "" unless @actions && authenticated?(request)
+
+      <<~HTML
+        <form class="action-form" method="post" action="#{h(request.script_name)}#{h(path)}">
+          <input type="hidden" name="authenticity_token" value="#{h(csrf_token(request))}">
+          <button class="action-button #{h(style)}" type="submit">#{h(label)}</button>
+        </form>
+      HTML
+    end
+
+    def job_actions(request, job)
+      return "" unless @actions && authenticated?(request)
+
+      jid = job.fetch("jid")
+      state = job["state"]
+      forms = []
+      if %w[ready scheduled retry_wait reserved].include?(state)
+        forms << action_form(request, "/jobs/#{jid}/cancel", state == "reserved" ? "Request cancellation" : "Cancel", "warning")
+      end
+      forms << action_form(request, "/jobs/#{jid}/retry", "Retry now", "success") if state == "dead"
+      forms << action_form(request, "/jobs/#{jid}/delete", "Delete", "danger") unless state == "reserved"
+      forms.empty? ? "" : %(<div class="actions">#{forms.join}</div>)
+    end
+
+    def queue_actions(request, queue)
+      return "" unless @actions && authenticated?(request)
+
+      if store.paused?(queue)
+        %(<div class="actions">#{action_form(request, "/queues/#{path_escape(queue)}/unpause", "Unpause queue", "success")}</div>)
+      else
+        %(<div class="actions">#{action_form(request, "/queues/#{path_escape(queue)}/pause", "Pause queue", "warning")}</div>)
+      end
     end
 
     def table(headers, rows)
@@ -877,9 +1083,36 @@ module WorkingBro
 
     def display_arguments(job)
       payload = active_job_payload(job)
-      return payload["arguments"] if payload&.key?("arguments")
+      arguments = payload&.key?("arguments") ? payload["arguments"] : parse_arguments(job)
+      redact_arguments(arguments)
+    end
 
-      parse_arguments(job)
+    def redact_arguments(value)
+      filtered = redact_argument_value(value)
+      filter = store.configuration.argument_filter
+      filter ? filter.call(filtered) : filtered
+    rescue StandardError => error
+      WorkingBro.logger.error("WorkingBro argument filter failed: #{error.class}: #{error.message}")
+      "[FILTERED]"
+    end
+
+    def redact_argument_value(value)
+      case value
+      when Array
+        value.map { |item| redact_argument_value(item) }
+      when Hash
+        value.each_with_object({}) do |(key, item), result|
+          result[key] = sensitive_argument_key?(key) ? "[FILTERED]" : redact_argument_value(item)
+        end
+      else
+        value
+      end
+    end
+
+    def sensitive_argument_key?(key)
+      store.configuration.sensitive_argument_keys.any? do |sensitive_key|
+        key.to_s.casecmp?(sensitive_key.to_s)
+      end
     end
 
     def active_job_payload(job)
@@ -941,30 +1174,6 @@ module WorkingBro
 
     def number(value)
       value.to_i.to_s.reverse.scan(/\d{1,3}/).join(",").reverse
-    end
-
-    def compact_number(value)
-      value = value.to_i
-      return format("%.1fk", value / 1_000.0).sub(".0k", "k") if value >= 1_000
-
-      value.to_s
-    end
-
-    def nice_axis_maximum(value)
-      return 1 if value <= 0
-
-      magnitude = 10**Math.log10(value).floor
-      normalized = value.to_f / magnitude
-      step = if normalized <= 1
-               1
-             elsif normalized <= 2
-               2
-             elsif normalized <= 5
-               5
-             else
-               10
-             end
-      step * magnitude
     end
 
     def empty_state(message)

@@ -71,4 +71,4 @@ end
 
 warn "Preview jobs: busy=#{busy_jid} retry=#{retry_jid} dead=#{dead_jid} success=#{success_jid}"
 
-run WorkingBro::Web
+run WorkingBro::Web.new(actions: true, authenticator: ->(_env) { true })

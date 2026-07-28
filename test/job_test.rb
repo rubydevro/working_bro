@@ -45,4 +45,21 @@ class JobTest < WorkingBroTestCase
       ExampleDslJob.perform_async(Object.new)
     end
   end
+
+  def test_same_job_and_arguments_are_unique_while_active
+    first = ExampleDslJob.perform_async(42)
+    second = ExampleDslJob.perform_async(42)
+
+    assert_equal first, second
+    assert_equal 24, first.length
+    assert_equal 1, @store.queue_size("critical")
+  end
+
+  def test_different_arguments_create_different_jobs
+    first = ExampleDslJob.perform_async(42)
+    second = ExampleDslJob.perform_async(43)
+
+    refute_equal first, second
+    assert_equal 2, @store.queue_size("critical")
+  end
 end

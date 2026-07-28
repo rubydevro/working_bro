@@ -1,0 +1,23 @@
+# frozen_string_literal: true
+
+class CreateWorkingBroOutboxEntries < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
+  def change
+    create_table :working_bro_outbox_entries do |t|
+      t.string :jid, null: false
+      t.string :unique_signature
+      t.text :payload, null: false
+      t.datetime :available_at, null: false
+      t.integer :attempts, null: false, default: 0
+      t.text :last_error
+      t.datetime :locked_at
+      t.string :locked_by
+      t.timestamps null: false
+    end
+
+    add_index :working_bro_outbox_entries, :jid, unique: true
+    add_index :working_bro_outbox_entries, :unique_signature, unique: true,
+      name: "index_working_bro_outbox_uniqueness"
+    add_index :working_bro_outbox_entries, [:available_at, :locked_at],
+      name: "index_working_bro_outbox_dispatch"
+  end
+end

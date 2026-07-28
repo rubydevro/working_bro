@@ -1,0 +1,9 @@
+# frozen_string_literal: true
+
+class AddWorkingBroOutboxUniqueness < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
+  def change
+    add_column :working_bro_outbox_entries, :unique_signature, :string
+    add_index :working_bro_outbox_entries, :unique_signature, unique: true,
+      name: "index_working_bro_outbox_uniqueness"
+  end
+end

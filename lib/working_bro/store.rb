@@ -5,6 +5,7 @@ require_relative "scripts"
 
 module WorkingBro
   Reservation = Data.define(:jid, :job_class, :args, :attempt_id, :token, :queue, :max_retries, :expires_at)
+  CoordinatorLease = Data.define(:process_id, :token)
 
   class Store
     attr_reader :redis, :keys, :configuration
@@ -21,7 +22,9 @@ module WorkingBro
       nil
     end
 
-    def enqueue(job_class:, args:, queue:, at: nil, max_retries: 25, expires_at: nil, jid: nil)
+    def enqueue(job_class:, args:, queue:, at: nil, max_retries: 25, expires_at: nil,
+      jid: nil, unique: :until_finished, unique_for: nil, retry_for: nil,
+      backtrace: 0, source_enqueued_at: nil)
       jid ||= SecureRandom.hex(12)
       now = redis_time
       scheduled_at = at ? Float(at) : now
@@ -30,22 +33,45 @@ module WorkingBro
       encoded_args = JSON.generate(args)
       JSON.parse(encoded_args)
       display_class = display_job_class(job_class, args)
+      unique_mode = normalize_unique_mode(unique)
+      unique_signature = unique_mode == "none" ? "" : JobSignature.digest(job_class, args)
+      unique_ttl = unique_for ? Float(unique_for).ceil : 0
+      retry_deadline = retry_for ? now + Float(retry_for) : 0
+      raise InvalidJob, "unique_for must be positive" if unique_for && unique_ttl <= 0
+      raise InvalidJob, "retry_for must be positive" if retry_for && Float(retry_for) <= 0
+      raise InvalidJob, "backtrace must be non-negative" if Integer(backtrace).negative?
+      fingerprint = enqueue_fingerprint(
+        job_class: job_class.to_s,
+        args:,
+        queue: queue.to_s,
+        at: at ? scheduled_at : nil,
+        max_retries: Integer(max_retries),
+        expires_at: expires_at ? expires : nil,
+        unique: unique_mode,
+        unique_for: unique_ttl,
+        retry_for: retry_for,
+        backtrace: Integer(backtrace)
+      )
 
       created = redis.eval(
         Scripts::ENQUEUE,
         keys: [
           keys.job(jid), keys.queue(queue), keys.queues, keys.scheduled, keys.events,
-          keys.metrics_minute(minute_bucket(now), queue), keys.job_classes
+          keys.metrics_minute(minute_bucket(now), queue), keys.job_classes,
+          keys.unique_job(unique_signature.empty? ? "disabled:#{jid}" : unique_signature)
         ],
         argv: [
           jid, job_class.to_s, encoded_args, queue.to_s, now, scheduled_at,
           Integer(max_retries), expires, configuration.metrics_retention,
-          display_class, keys.prefix
+          display_class, keys.prefix, fingerprint, unique_signature,
+          unique_mode, unique_ttl, retry_deadline, Integer(backtrace),
+          source_enqueued_at ? [now - Float(source_enqueued_at), 0].max : 0
         ]
       )
-      raise InvalidJob, "job ID #{jid} already exists with a different enqueue" unless created == 1
+      status, accepted_jid = created
+      raise InvalidJob, "job ID #{jid} already exists with a different enqueue" if Integer(status).zero?
 
-      jid
+      accepted_jid
     rescue JSON::GeneratorError, TypeError => error
       raise InvalidJob, "arguments must be JSON-safe: #{error.message}"
     end
@@ -93,10 +119,28 @@ module WorkingBro
       true
     end
 
-    def fail(reservation, error, process_id:)
+    def ack_cancelled(reservation, process_id:)
+      now = redis_time
+      result = redis.eval(
+        Scripts::ACK_CANCELLED,
+        keys: [keys.inflight(process_id), keys.events],
+        argv: [
+          reservation.jid, reservation.attempt_id, reservation.token, now,
+          keys.prefix, configuration.history_retention
+        ]
+      )
+      raise StaleReservation, "attempt #{reservation.attempt_id} no longer owns job #{reservation.jid}" unless result == 1
+
+      true
+    end
+
+    def fail(reservation, error, process_id:, retry_delay: nil, retryable: true)
       now = redis_time
       retry_count = Integer(redis.hget(keys.job(reservation.jid), "retry_count") || 0)
-      retry_at = now + retry_delay(retry_count)
+      delay = [retry_delay.nil? ? default_retry_delay(retry_count) : Float(retry_delay), 0].max
+      retry_at = now + delay
+      backtrace_lines = Integer(redis.hget(keys.job(reservation.jid), "backtrace_lines") || 0)
+      encoded_backtrace = JSON.generate(Array(error.backtrace).first(backtrace_lines))
       result = redis.eval(
         Scripts::FAIL,
         keys: [
@@ -106,7 +150,8 @@ module WorkingBro
         argv: [
           reservation.jid, reservation.attempt_id, reservation.token, now,
           error.class.name, error.message.to_s.byteslice(0, 1_000), retry_at, reservation.queue,
-          keys.prefix, configuration.history_retention
+          keys.prefix, configuration.history_retention, retryable ? "1" : "0",
+          encoded_backtrace, delay
         ]
       )
       raise StaleReservation, "attempt #{reservation.attempt_id} no longer owns job #{reservation.jid}" if result.first == "stale"
@@ -139,6 +184,10 @@ module WorkingBro
       now
     end
 
+    def update_process(process_id, metadata)
+      redis.hset(keys.process(process_id), metadata.transform_keys(&:to_s))
+    end
+
     def unregister_process(process_id)
       redis.multi do |transaction|
         transaction.zrem(keys.processes, process_id)
@@ -146,25 +195,49 @@ module WorkingBro
       end
     end
 
-    def reap_dead_processes(limit: 100)
+    def acquire_coordinator(process_id, lease: nil, ttl: configuration.coordinator_lease_ttl)
+      candidate = "#{process_id}:#{SecureRandom.hex(12)}"
+      token = redis.eval(
+        Scripts::ACQUIRE_COORDINATOR,
+        keys: [keys.coordinator_lock, keys.coordinator_epoch],
+        argv: [lease&.token.to_s, candidate, (Float(ttl) * 1_000).ceil]
+      )
+      token ? CoordinatorLease.new(process_id:, token:) : nil
+    end
+
+    def release_coordinator(lease)
+      redis.eval(
+        Scripts::RELEASE_COORDINATOR,
+        keys: [keys.coordinator_lock],
+        argv: [lease.token]
+      ) == 1
+    end
+
+    def reap_dead_processes(limit: 100, coordinator_lease: nil)
       cutoff = redis_time - configuration.dead_after
       process_ids = redis.zrangebyscore(keys.processes, "-inf", cutoff, limit: [0, limit])
       process_ids.each_with_object({ recovered: 0, poisoned: 0, processes: 0 }) do |process_id, totals|
         result = redis.eval(
           Scripts::RECOVER,
-          keys: [keys.processes, keys.inflight(process_id), keys.dead, keys.events],
-          argv: [process_id, cutoff, 1_000, keys.prefix, redis_time, configuration.max_crashes]
+          keys: [keys.processes, keys.inflight(process_id), keys.dead, keys.events, keys.coordinator_lock],
+          argv: [
+            process_id, cutoff, 1_000, keys.prefix, redis_time,
+            configuration.max_crashes, coordinator_lease&.token.to_s,
+            Float(configuration.crash_window).ceil
+          ]
         )
+        raise StaleCoordinatorLease, "coordinator lease was lost" if Integer(result[0]).negative?
+
         totals[:recovered] += Integer(result[0])
         totals[:poisoned] += Integer(result[1])
         totals[:processes] += 1
       end
     end
 
-    def promote_due(limit: 1_000)
+    def promote_due(limit: 1_000, coordinator_lease: nil)
       now = redis_time
-      scheduled = promote_set(keys.scheduled, now, limit)
-      retries = promote_set(keys.retries, now, limit)
+      scheduled = promote_set(keys.scheduled, now, limit, coordinator_lease)
+      retries = promote_set(keys.retries, now, limit, coordinator_lease)
       { scheduled: scheduled, retries: retries }
     end
 
@@ -178,6 +251,44 @@ module WorkingBro
 
     def paused?(queue)
       redis.sismember(keys.paused, queue.to_s)
+    end
+
+    def active_unique_jid(signature)
+      jid = redis.get(keys.unique_job(signature))
+      return unless jid
+
+      state = redis.hget(keys.job(jid), "state")
+      return jid if %w[ready scheduled reserved retry_wait].include?(state)
+
+      nil
+    end
+
+    def cancel(jid)
+      redis.eval(
+        Scripts::CANCEL,
+        keys: [keys.job(jid), keys.scheduled, keys.retries, keys.events],
+        argv: [jid, redis_time, keys.prefix]
+      ).to_sym
+    end
+
+    def cancel_requested?(jid)
+      !redis.hget(keys.job(jid), "cancel_requested_at").nil?
+    end
+
+    def retry_dead(jid)
+      redis.eval(
+        Scripts::RETRY_DEAD,
+        keys: [keys.job(jid), keys.dead, keys.events],
+        argv: [jid, redis_time, keys.prefix]
+      ).to_sym
+    end
+
+    def delete_job(jid)
+      redis.eval(
+        Scripts::DELETE_JOB,
+        keys: [keys.job(jid), keys.scheduled, keys.retries, keys.dead, keys.events],
+        argv: [jid, redis_time, keys.prefix]
+      ).to_sym
     end
 
     def job(jid)
@@ -300,7 +411,9 @@ module WorkingBro
           counts = {
             "enqueued" => Integer(values.fetch("enqueued", 0)),
             "success" => Integer(values.fetch("success", 0)),
-            "failure" => Integer(values.fetch("failure", 0))
+            "failure" => Integer(values.fetch("failure", 0)),
+            "execution_seconds" => Float(values.fetch("execution_seconds", 0)),
+            "queue_latency_seconds" => Float(values.fetch("queue_latency_seconds", 0))
           }
           next if !include_empty && counts.values.all?(&:zero?)
 
@@ -314,7 +427,90 @@ module WorkingBro
       seconds.to_f + (microseconds.to_f / 1_000_000)
     end
 
+    def health
+      now = redis_time
+      {
+        "redis" => redis.ping == "PONG" ? "ok" : "error",
+        "processes" => redis.zcard(keys.processes),
+        "stale_processes" => redis.zcount(keys.processes, "-inf", now - configuration.dead_after),
+        "coordinator" => redis.get(keys.coordinator_lock),
+        "queues" => queue_names.to_h { |queue| [queue, queue_size(queue)] },
+        "retries" => retry_size,
+        "dead" => dead_size
+      }
+    end
+
+    def check_invariants(limit: 1_000)
+      issues = []
+      redis.scan_each(match: "#{keys.prefix}job:*", count: 100).take(limit).each do |job_key|
+        values = redis.hgetall(job_key)
+        jid = values["jid"]
+        next unless jid
+
+        state = values["state"]
+        queue = values["queue"]
+        present = case state
+                  when "ready" then !redis.lpos(keys.queue(queue), jid).nil?
+                  when "scheduled" then !redis.zscore(keys.scheduled, jid).nil?
+                  when "retry_wait" then !redis.zscore(keys.retries, jid).nil?
+                  when "dead" then !redis.zscore(keys.dead, jid).nil?
+                  when "reserved"
+                    process_id = values["process_id"]
+                    process_id && !redis.lpos(keys.inflight(process_id), jid).nil?
+                  else true
+                  end
+        issues << { "type" => "job_missing_from_state_index", "jid" => jid, "state" => state } unless present
+
+        signature = values["unique_signature"]
+        mode = values["unique_mode"]
+        should_lock = !signature.to_s.empty? &&
+          %w[ready scheduled retry_wait].include?(state) ||
+          (!signature.to_s.empty? && mode == "until_finished" && state == "reserved")
+        lock_jid = signature.to_s.empty? ? nil : redis.get(keys.unique_job(signature))
+        if should_lock && lock_jid != jid
+          issues << { "type" => "missing_uniqueness_lock", "jid" => jid, "state" => state }
+        elsif !should_lock && lock_jid == jid
+          issues << { "type" => "stale_uniqueness_lock", "jid" => jid, "state" => state }
+        end
+      end
+
+      queue_names.each do |queue|
+        redis.lrange(keys.queue(queue), 0, limit - 1).each do |jid|
+          state = redis.hget(keys.job(jid), "state")
+          issues << { "type" => "dangling_queue_entry", "jid" => jid, "queue" => queue } unless state == "ready"
+        end
+      end
+      redis.scan_each(match: "#{keys.prefix}unique:*", count: 100).take(limit).each do |unique_key|
+        jid = redis.get(unique_key)
+        state = jid && redis.hget(keys.job(jid), "state")
+        unless %w[ready scheduled reserved retry_wait].include?(state)
+          issues << { "type" => "dangling_uniqueness_lock", "jid" => jid, "key" => unique_key }
+        end
+      end
+      issues
+    end
+
     private
+
+    def normalize_unique_mode(value)
+      return "none" if value == false || value.to_s == "none"
+      return "until_executing" if value.to_s == "until_executing"
+      return "until_finished" if value == true || value.to_s == "until_finished"
+
+      raise InvalidJob, "unique must be false, :until_executing, or :until_finished"
+    end
+
+    def enqueue_fingerprint(job_class:, args:, queue:, at:, max_retries:, expires_at:, **options)
+      Digest::SHA256.hexdigest(JSON.generate(
+        "class" => job_class,
+        "args" => args,
+        "queue" => queue,
+        "at" => at,
+        "max_retries" => max_retries,
+        "expires_at" => expires_at,
+        "options" => options
+      ))
+    end
 
     def display_job_class(job_class, args)
       return job_class.to_s unless job_class.to_s == "WorkingBro::ActiveJobWrapper"
@@ -323,15 +519,18 @@ module WorkingBro
       payload.is_a?(Hash) ? payload.fetch("job_class", job_class).to_s : job_class.to_s
     end
 
-    def promote_set(set_key, now, limit)
-      redis.eval(
+    def promote_set(set_key, now, limit, coordinator_lease)
+      result = redis.eval(
         Scripts::PROMOTE,
-        keys: [set_key, keys.events],
-        argv: [now, limit, keys.prefix]
+        keys: [set_key, keys.events, keys.coordinator_lock],
+        argv: [now, limit, keys.prefix, coordinator_lease&.token.to_s]
       )
+      raise StaleCoordinatorLease, "coordinator lease was lost" if Integer(result).negative?
+
+      result
     end
 
-    def retry_delay(retry_count)
+    def default_retry_delay(retry_count)
       (retry_count**4) + 15 + (rand(10) * (retry_count + 1))
     end
 

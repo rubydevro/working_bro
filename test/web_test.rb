@@ -28,6 +28,22 @@ class WebTest < WorkingBroTestCase
     assert_includes queue.body, "EmailJob"
   end
 
+  def test_health_endpoints_are_json_and_readiness_checks_invariants
+    live = @request.get("/health/live")
+    ready = @request.get("/health/ready")
+
+    assert_equal 200, live.status
+    assert_equal "ok", JSON.parse(live.body).fetch("status")
+    assert_equal 200, ready.status
+    assert_equal "ok", JSON.parse(ready.body).fetch("redis")
+
+    jid = @store.enqueue(job_class: "BrokenHealthJob", args: [], queue: "default")
+    @store.redis.lrem(@store.keys.queue("default"), 1, jid)
+    unhealthy = @request.get("/health")
+    assert_equal 503, unhealthy.status
+    assert_operator JSON.parse(unhealthy.body).fetch("invariants"), :>, 0
+  end
+
   def test_busy_process_and_job_detail_pages
     @store.register_process("process-1")
     jid = @store.enqueue(job_class: "SlowJob", args: ["<script>alert(1)</script>"], queue: "default")
@@ -85,12 +101,69 @@ class WebTest < WorkingBroTestCase
     assert_equal 200, response.status
     assert_includes response.body, "metrics_queue"
     assert_includes response.body, 'class="metrics-chart"'
-    assert_includes response.body, 'class="chart-line chart-enqueued"'
-    assert_includes response.body, 'class="chart-line chart-success"'
-    assert_includes response.body, 'class="chart-line chart-failure"'
+    assert_includes response.body, "data-working-bro-metrics"
+    assert_includes response.body, 'src="/assets/chart.umd.min.js"'
+    assert_includes response.body, 'src="/assets/metrics.js"'
+    refute_includes response.body, '<svg class="metrics-chart"'
     assert_includes response.body, "Throughput"
     assert_includes response.body, "Succeeded"
     assert_includes response.body, "Failed attempts"
+  end
+
+  def test_metrics_json_exposes_aligned_live_chart_series
+    @store.enqueue(job_class: "MetricJob", args: [], queue: "metrics_queue")
+    reservation = @store.reserve(queue: "metrics_queue", process_id: "metrics-worker")
+    @store.ack(reservation, process_id: "metrics-worker")
+
+    response = @request.get("/metrics.json?minutes=2")
+    payload = JSON.parse(response.body)
+
+    assert_equal 200, response.status
+    assert_equal "application/json; charset=utf-8", response.content_type
+    assert_equal "no-store", response.headers.fetch("cache-control")
+    assert_equal 2, payload.fetch("minutes")
+    assert_equal 2, payload.fetch("timestamps").length
+    assert_equal 2, payload.fetch("labels").length
+    assert_equal [0, 1], payload.dig("series", "enqueued")
+    assert_equal [0, 1], payload.dig("series", "success")
+    assert_equal [0, 0], payload.dig("series", "failure")
+    assert_equal 1, payload.dig("totals", "enqueued")
+    assert_equal 1, payload.dig("totals", "success")
+    assert_equal "100.0%", payload.dig("totals", "success_rate")
+    assert_match(/\A\d{4}-\d{2}-\d{2}T/, payload.fetch("generated_at"))
+  end
+
+  def test_metrics_json_validates_and_clamps_minutes
+    invalid = @request.get("/metrics.json?minutes=nope")
+    minimum = JSON.parse(@request.get("/metrics.json?minutes=0").body)
+
+    assert_equal 400, invalid.status
+    assert_equal({ "error" => "minutes must be an integer" }, JSON.parse(invalid.body))
+    assert_equal 1, minimum.fetch("minutes")
+    assert_equal 1, minimum.fetch("labels").length
+  end
+
+  def test_chart_assets_are_served_by_the_gem
+    chart = @request.get("/assets/chart.umd.min.js")
+    metrics = @request.get("/assets/metrics.js")
+
+    assert_equal 200, chart.status
+    assert_equal "text/javascript; charset=utf-8", chart.content_type
+    assert_includes chart.body, "Chart.js v4.5.1"
+    assert_equal "public, max-age=31536000, immutable", chart.headers.fetch("cache-control")
+
+    assert_equal 200, metrics.status
+    assert_equal "text/javascript; charset=utf-8", metrics.content_type
+    assert_includes metrics.body, "POLL_INTERVAL = 5000"
+    assert_includes metrics.body, "chart.update(\"none\")"
+  end
+
+  def test_metrics_assets_and_endpoint_honor_mount_prefix
+    response = @request.get("/metrics", "SCRIPT_NAME" => "/working_bro")
+
+    assert_includes response.body, 'data-metrics-url="/working_bro/metrics.json?minutes=60"'
+    assert_includes response.body, 'src="/working_bro/assets/chart.umd.min.js"'
+    assert_includes response.body, 'src="/working_bro/assets/metrics.js"'
   end
 
   def test_job_tables_have_page_based_navigation
@@ -179,8 +252,8 @@ class WebTest < WorkingBroTestCase
   end
 
   def test_job_class_dropdown_filters_ready_jobs_with_pagination
-    selected_jids = 27.times.map do
-      @store.enqueue(job_class: "SelectedJob", args: [], queue: "filtered")
+    selected_jids = 27.times.map do |index|
+      @store.enqueue(job_class: "SelectedJob", args: [index], queue: "filtered")
     end
     other_jid = @store.enqueue(job_class: "OtherJob", args: [], queue: "filtered")
 
@@ -201,21 +274,21 @@ class WebTest < WorkingBroTestCase
   def test_job_class_dropdown_filters_each_job_collection
     @store.register_process("filter-worker")
 
-    busy_selected = @store.enqueue(job_class: "SelectedJob", args: [], queue: "busy-selected")
-    busy_other = @store.enqueue(job_class: "OtherJob", args: [], queue: "busy-other")
+    busy_selected = @store.enqueue(job_class: "SelectedJob", args: ["busy"], queue: "busy-selected")
+    busy_other = @store.enqueue(job_class: "OtherJob", args: ["busy"], queue: "busy-other")
     @store.reserve(queue: "busy-selected", process_id: "filter-worker")
     @store.reserve(queue: "busy-other", process_id: "filter-worker")
 
-    scheduled_selected = @store.enqueue(job_class: "SelectedJob", args: [], queue: "scheduled", at: @store.redis_time + 600)
-    scheduled_other = @store.enqueue(job_class: "OtherJob", args: [], queue: "scheduled", at: @store.redis_time + 600)
+    scheduled_selected = @store.enqueue(job_class: "SelectedJob", args: ["scheduled"], queue: "scheduled", at: @store.redis_time + 600)
+    scheduled_other = @store.enqueue(job_class: "OtherJob", args: ["scheduled"], queue: "scheduled", at: @store.redis_time + 600)
 
-    retry_selected = @store.enqueue(job_class: "SelectedJob", args: [], queue: "retry-selected", max_retries: 1)
-    retry_other = @store.enqueue(job_class: "OtherJob", args: [], queue: "retry-other", max_retries: 1)
+    retry_selected = @store.enqueue(job_class: "SelectedJob", args: ["retry"], queue: "retry-selected", max_retries: 1)
+    retry_other = @store.enqueue(job_class: "OtherJob", args: ["retry"], queue: "retry-other", max_retries: 1)
     @store.fail(@store.reserve(queue: "retry-selected", process_id: "filter-worker"), RuntimeError.new("retry"), process_id: "filter-worker")
     @store.fail(@store.reserve(queue: "retry-other", process_id: "filter-worker"), RuntimeError.new("retry"), process_id: "filter-worker")
 
-    dead_selected = @store.enqueue(job_class: "SelectedJob", args: [], queue: "dead-selected", max_retries: 0)
-    dead_other = @store.enqueue(job_class: "OtherJob", args: [], queue: "dead-other", max_retries: 0)
+    dead_selected = @store.enqueue(job_class: "SelectedJob", args: ["dead"], queue: "dead-selected", max_retries: 0)
+    dead_other = @store.enqueue(job_class: "OtherJob", args: ["dead"], queue: "dead-other", max_retries: 0)
     @store.fail(@store.reserve(queue: "dead-selected", process_id: "filter-worker"), RuntimeError.new("dead"), process_id: "filter-worker")
     @store.fail(@store.reserve(queue: "dead-other", process_id: "filter-worker"), RuntimeError.new("dead"), process_id: "filter-worker")
 
@@ -231,5 +304,188 @@ class WebTest < WorkingBroTestCase
       refute_includes response.body, other_jid, path
       assert_includes response.body, "Showing 1–1 of 1 jobs", path
     end
+  end
+
+  def test_web_actions_are_default_deny_and_require_an_authenticator
+    assert_raises(WorkingBro::ConfigurationError) do
+      WorkingBro::Web.new(store: @store, actions: true)
+    end
+
+    jid = @store.enqueue(job_class: "ProtectedJob", args: [], queue: "default")
+    response = @request.post("/jobs/#{jid}/cancel")
+
+    assert_equal 405, response.status
+    assert_equal "ready", @store.job(jid).fetch("state")
+  end
+
+  def test_authenticated_cancel_action_requires_csrf_and_honors_mount_prefix
+    jid = @store.enqueue(job_class: "ActionJob", args: [], queue: "default")
+    request = action_request
+    headers = action_headers.merge("SCRIPT_NAME" => "/working_bro")
+    page = request.get("/jobs/#{jid}", headers)
+    token = authenticity_token(page.body)
+
+    assert_includes page.body, "Cancel"
+    assert_includes page.body, "/working_bro/jobs/#{jid}/cancel"
+    assert_equal 403, request.post("/jobs/#{jid}/cancel", action_headers).status
+    assert_equal 403, request.post("/jobs/#{jid}/cancel", action_headers.merge(params: { authenticity_token: "wrong" })).status
+
+    response = request.post(
+      "/jobs/#{jid}/cancel",
+      headers.merge(params: { authenticity_token: token })
+    )
+
+    assert_equal 303, response.status
+    assert_equal "/working_bro/jobs/#{jid}", response.headers.fetch("location")
+    assert_equal "cancelled", @store.job(jid).fetch("state")
+  end
+
+  def test_unauthenticated_web_action_is_forbidden
+    jid = @store.enqueue(job_class: "ProtectedJob", args: [], queue: "default")
+    request = action_request
+    page = request.get("/jobs/#{jid}", action_headers)
+    token = authenticity_token(page.body)
+
+    response = request.post(
+      "/jobs/#{jid}/cancel",
+      params: { authenticity_token: token }
+    )
+
+    assert_equal 403, response.status
+    assert_equal "ready", @store.job(jid).fetch("state")
+  end
+
+  def test_authenticated_retry_and_delete_actions
+    retry_jid = dead_job("RetryActionJob")
+    request = action_request
+    retry_page = request.get("/jobs/#{retry_jid}", action_headers)
+
+    assert_includes retry_page.body, "Retry now"
+    retry_response = request.post(
+      "/jobs/#{retry_jid}/retry",
+      action_headers.merge(params: { authenticity_token: authenticity_token(retry_page.body) })
+    )
+    assert_equal 303, retry_response.status
+    assert_equal "ready", @store.job(retry_jid).fetch("state")
+
+    delete_jid = dead_job("DeleteActionJob")
+    delete_page = request.get("/jobs/#{delete_jid}", action_headers)
+    delete_response = request.post(
+      "/jobs/#{delete_jid}/delete",
+      action_headers.merge(params: { authenticity_token: authenticity_token(delete_page.body) })
+    )
+    assert_equal 303, delete_response.status
+    assert_nil @store.job(delete_jid)
+  end
+
+  def test_authenticated_queue_pause_and_unpause_actions
+    @store.enqueue(job_class: "QueueActionJob", args: [], queue: "controllable")
+    request = action_request
+    page = request.get("/queues/controllable", action_headers)
+    token = authenticity_token(page.body)
+
+    assert_includes page.body, "Pause queue"
+    paused = request.post(
+      "/queues/controllable/pause",
+      action_headers.merge(params: { authenticity_token: token })
+    )
+    assert_equal 303, paused.status
+    assert @store.paused?("controllable")
+
+    page = request.get("/queues/controllable", action_headers)
+    assert_includes page.body, "Unpause queue"
+    unpaused = request.post(
+      "/queues/controllable/unpause",
+      action_headers.merge(params: { authenticity_token: authenticity_token(page.body) })
+    )
+    assert_equal 303, unpaused.status
+    refute @store.paused?("controllable")
+  end
+
+  def test_invalid_job_action_returns_conflict
+    jid = @store.enqueue(job_class: "BusyActionJob", args: [], queue: "default")
+    @store.reserve(queue: "default", process_id: "worker-1")
+    request = action_request
+    page = request.get("/jobs/#{jid}", action_headers)
+
+    response = request.post(
+      "/jobs/#{jid}/delete",
+      action_headers.merge(params: { authenticity_token: authenticity_token(page.body) })
+    )
+
+    assert_equal 409, response.status
+    assert_equal "reserved", @store.job(jid).fetch("state")
+  end
+
+  def test_sensitive_argument_keys_are_redacted_recursively
+    jid = @store.enqueue(
+      job_class: "SecretJob",
+      args: [{
+        "email" => "visible@example.com",
+        "password" => "super-secret",
+        "nested" => { "ACCESS_TOKEN" => "token-value" }
+      }],
+      queue: "default"
+    )
+
+    listing = @request.get("/queues/default")
+    detail = @request.get("/jobs/#{jid}")
+
+    [listing, detail].each do |response|
+      assert_includes response.body, "visible@example.com"
+      assert_includes response.body, "[FILTERED]"
+      refute_includes response.body, "super-secret"
+      refute_includes response.body, "token-value"
+    end
+    assert_equal "super-secret", @store.job(jid).fetch("args").first.fetch("password")
+  end
+
+  def test_custom_argument_filter_can_transform_display_without_changing_payload
+    @store.configuration.argument_filter = lambda do |arguments|
+      arguments.map { |value| value == "private" ? "[CUSTOM]" : value }
+    end
+    jid = @store.enqueue(job_class: "CustomFilterJob", args: ["public", "private"], queue: "default")
+
+    response = @request.get("/jobs/#{jid}")
+
+    assert_includes response.body, "public"
+    assert_includes response.body, "[CUSTOM]"
+    refute_includes response.body, "&quot;private&quot;"
+    assert_equal ["public", "private"], @store.job(jid).fetch("args")
+  end
+
+  def test_failing_argument_filter_fails_closed
+    @store.configuration.argument_filter = ->(_arguments) { raise "filter broke" }
+    jid = @store.enqueue(job_class: "FailClosedFilterJob", args: ["must-not-leak"], queue: "default")
+
+    response = @request.get("/jobs/#{jid}")
+
+    assert_includes response.body, "[FILTERED]"
+    refute_includes response.body, "must-not-leak"
+  end
+
+  private
+
+  def action_request
+    authenticator = ->(environment) { environment["HTTP_X_WORKING_BRO_ADMIN"] == "yes" }
+    Rack::MockRequest.new(WorkingBro::Web.new(store: @store, actions: true, authenticator:))
+  end
+
+  def action_headers
+    { "HTTP_X_WORKING_BRO_ADMIN" => "yes" }
+  end
+
+  def authenticity_token(body)
+    match = body.match(/name="authenticity_token" value="([^"]+)"/)
+    raise "authenticity token was not rendered" unless match
+
+    match[1]
+  end
+
+  def dead_job(job_class)
+    jid = @store.enqueue(job_class:, args: [], queue: "dead-actions", max_retries: 0)
+    reservation = @store.reserve(queue: "dead-actions", process_id: "dead-action-worker")
+    @store.fail(reservation, RuntimeError.new("dead"), process_id: "dead-action-worker")
+    jid
   end
 end
